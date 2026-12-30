@@ -1,0 +1,30 @@
+name: Build Komorebi EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Windows EXE and ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://github.com" -OutFile "love.zip"
+          Expand-Archive -Path "love.zip" -DestinationPath "love_bin"
+          Compress-Archive -Path "src\*" -DestinationPath "game.love"
+          New-Item -ItemType Directory -Path "release"
+          cmd /c copy /b "love_bin\love-11.5-win64\love.exe"+"game.love" "release\Komorebi.exe"
+          Copy-Item "love_bin\love-11.5-win64\*.dll" "release\"
+          Copy-Item "love_bin\love-11.5-win64\license.txt" "release\"
+
+      - name: Upload ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Komorebi-Windows-x64
+          path: release/*
