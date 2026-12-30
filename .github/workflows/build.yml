@@ -1,30 +1,236 @@
-name: Build Komorebi EXE
+# .github/workflows/build.yml
+# Коморэби: Сад Тысячи Лепестков — сборка Windows .exe + .love
+# LÖVE 11.5 | Чистый bash — обход бага PowerShell/WindowsBase.dll
+# Источники: love-actions/love-actions-windows@v2, pfirsich/makelove
+
+name: Build Komorebi
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
 
+env:
+  LOVE_VERSION: "11.5"
+  GAME_NAME: "Komorebi"
+  LOVE_URL: "https://github.com/love2d/love/releases/download/11.5/love-11.5-win64.zip"
+
+# ═══════════════════════════════════════════════
+# JOB 1 — Проверка синтаксиса Lua
+# ═══════════════════════════════════════════════
 jobs:
-  build:
-    runs-on: windows-latest
+  lint:
+    name: "Lua Syntax Check"
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Windows EXE and ZIP
-        shell: pwsh
+      - name: Install luac 5.1
         run: |
-          $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -Uri "https://github.com" -OutFile "love.zip"
-          Expand-Archive -Path "love.zip" -DestinationPath "love_bin"
-          Compress-Archive -Path "src\*" -DestinationPath "game.love"
-          New-Item -ItemType Directory -Path "release"
-          cmd /c copy /b "love_bin\love-11.5-win64\love.exe"+"game.love" "release\Komorebi.exe"
-          Copy-Item "love_bin\love-11.5-win64\*.dll" "release\"
-          Copy-Item "love_bin\love-11.5-win64\license.txt" "release\"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lua5.1
 
-      - name: Upload ZIP Artifact
-        uses: actions/upload-artifact@v4
+      - name: Check all .lua files
+        run: |
+          echo "=== Проверка синтаксиса ==="
+          FAIL=0
+          for f in src/*.lua; do
+            if luac5.1 -p "$f" 2>&1; then
+              echo "  OK  $f"
+            else
+              echo "  FAIL $f"
+              FAIL=1
+            fi
+          done
+          [ $FAIL -eq 0 ] || exit 1
+          echo "Все файлы валидны."
+
+  # ═══════════════════════════════════════════════
+  # JOB 2 — Сборка game.love (ZIP из src/)
+  # ═══════════════════════════════════════════════
+  build-love:
+    name: "Build game.love"
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack src/ into game.love
+        run: |
+          cd src
+          zip -9 -r ../game.love .
+          cd ..
+          ls -lh game.love
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-love
+          path: game.love
+          retention-days: 30
+
+  # ═══════════════════════════════════════════════
+  # JOB 3 — Windows EXE через love-actions (официальный)
+  # Использует love-actions/love-actions-windows@v2
+  # который поддерживает LÖVE 11.5 и делает fusion + ZIP [[2]][[18]]
+  # ═══════════════════════════════════════════════
+  build-windows:
+    name: "Build Windows EXE + ZIP"
+    needs: build-love
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash          # ← КЛЮЧЕВОЕ: bash вместо pwsh, нет WindowsBase.dll
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download game.love
+        uses: actions/download-artifact@v4
+        with:
+          name: game-love
+          path: .
+
+      # ── Способ A: официальный love-actions ──────────────
+      - name: Build with love-actions-windows v2
+        id: love-build
+        continue-on-error: true
+        uses: love-actions/love-actions-windows@v2
+        with:
+          love-version: "11.5"
+          love-package: "./game.love"
+          product-name: "Komorebi"
+          output-folder: "./dist"
+
+      # ── Способ B: ручной fusion на bash (fallback) ──────
+      - name: Manual fusion fallback (bash)
+        if: steps.love-build.outcome == 'failure'
+        run: |
+          echo "=== Fallback: ручная сборка через bash ==="
+
+          # Скачиваем LÖVE 11.5
+          curl -L -o love.zip "${{ env.LOVE_URL }}"
+          mkdir -p love
+          unzip -q love.zip -d love
+
+          # Находим папку LÖVE
+          LOVE_DIR=$(ls -d love/love-*-win64 | head -1)
+          echo "LOVE_DIR = $LOVE_DIR"
+
+          # Fusion: love.exe + game.love = Komorebi.exe
+          cat "$LOVE_DIR/love.exe" game.love > "Komorebi.exe"
+          ls -lh Komorebi.exe
+
+          # Формируем dist/
+          mkdir -p dist/Komorebi
+          cp Komorebi.exe dist/Komorebi/
+          cp "$LOVE_DIR/"*.dll dist/Komorebi/ 2>/dev/null || true
+          cp "$LOVE_DIR/license.txt" dist/Komorebi/ 2>/dev/null || true
+          cp "$LOVE_DIR/readme.txt"  dist/Komorebi/ 2>/dev/null || true
+
+          # ZIP дистрибутива
+          cd dist
+          zip -9 -r ../Komorebi-Windows-x64.zip Komorebi/
+          cd ..
+          ls -lh Komorebi-Windows-x64.zip
+
+      - name: Collect outputs (method A)
+        if: steps.love-build.outcome == 'success'
+        run: |
+          mkdir -p final
+          cp -r dist/* final/ 2>/dev/null || true
+          # love-actions кладёт ZIP в dist/
+          ls -la dist/ final/ 2>/dev/null || true
+
+      - name: Collect outputs (method B fallback)
+        if: steps.love-build.outcome == 'failure'
+        run: |
+          mkdir -p final
+          cp Komorebi.exe final/ 2>/dev/null || true
+          cp Komorebi-Windows-x64.zip final/ 2>/dev/null || true
+          cp -r dist/* final/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
         with:
           name: Komorebi-Windows-x64
-          path: release/*
+          path: |
+            final/**/*.exe
+            final/**/*.zip
+            final/**/*.dll
+          if-no-files-found: warn
+          retention-days: 90
+
+  # ═══════════════════════════════════════════════
+  # JOB 4 — Кроссплатформенный .love (Linux/Mac)
+  # ═══════════════════════════════════════════════
+  build-love-cross:
+    name: "Build cross-platform .love"
+    needs: build-love
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download game.love
+        uses: actions/download-artifact@v4
+        with:
+          name: game-love
+          path: .
+
+      - name: Rename
+        run: cp game.love Komorebi.love
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Komorebi-love
+          path: Komorebi.love
+          retention-days: 90
+
+  # ═══════════════════════════════════════════════
+  # JOB 5 — GitHub Release (только по тегу v*)
+  # ═══════════════════════════════════════════════
+  release:
+    name: "GitHub Release"
+    needs: [build-windows, build-love-cross]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          find artifacts/ -name "*.zip"  -exec cp {} release/ \;
+          find artifacts/ -name "*.love" -exec cp {} release/ \;
+          find artifacts/ -name "*.exe"  -exec cp {} release/ \;
+          ls -lh release/
+
+      - name: Write release notes
+        run: |
+          TAG=${GITHUB_REF#refs/tags/}
+          cat > notes.md << 'EOF'
+          ## Коморэби: Сад Тысячи Лепестков
+
+          ### Windows
+          1. Скачайте `Komorebi-Windows-x64.zip`
+          2. Распакуйте
+          3. Запустите `Komorebi.exe`
+
+          ### Linux / macOS
+          1. Установите LÖVE 11.5 → https://love2d.org/
+          2. Скачайте `Komorebi.love`
+          3. `love Komorebi.love`
+
+          ### Управление
+          WASD — ходьба | Shift — бег | ЛКМ/Пробел — инструмент
+          E/Enter — действие | 1-9/Колесо — слот | Tab/I — свиток
+          M — карта | J — квесты | F5 — сохранить | Esc — меню
+          EOF
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          body_path: notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
